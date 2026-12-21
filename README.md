@@ -1,1 +1,194 @@
-# ember.postgresql
+# PostgreSQL sensor
+
+Captures what a PostgreSQL server does as the database cluster's sensor. It can send standalone or through the
+optional host agent:
+
+- **`db`**: every statement a client runs, as it completes: its text (up to 64 KiB, the placeholders of prepared
+  statements but never their parameter values), the database, the session role, the client's address and program
+  (`application_name`), the backend pid, and the result: SQLSTATE (`0` on success) and the rows returned or changed.
+  Statements that fail are reported too, syntax errors included: an injected statement fails or does something the
+  profile has never seen. The SQL that functions, procedures and `DO` blocks run is part of the statement that
+  called them, not reported separately.
+- **`db_session`**: every connection attempt, successful or failed: the user and database the client asked for, its
+  program, the `pg_hba.conf` method and the SQLSTATE of a failure (a wrong password, a `reject` rule, any other
+  refusal while it connects).
+
+The platform joins a statement to the service request that ran it through the backend pid, which the service's
+sensor reports when it connects (`pg_connect`), and keeps it in the stream of that service against this database.
+
+A backend never waits on the sender or writes to clients. A full or unavailable local queue drops and counts
+submissions. The sender extracts observations and seals raw events before signing and uploading them.
+
+## Get the installer
+
+Supported: PostgreSQL 15, 16, 17 and 18 on Linux amd64 with glibc (the official Debian-based `postgres` images,
+PGDG and distribution packages). Alpine images (musl) are not supported.
+
+Download the archive for your server's **major version** and `SHA256SUMS` from the same
+[release](https://github.com/cloudproud/ember.postgresql/releases). For example, for PostgreSQL 17, in an empty
+directory:
+
+```shell
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf ember-postgres-17-linux-amd64.tar.gz
+```
+
+The bundle contains `install.sh`, `PG_MAJOR`, `ember.so`, `libember_native.so`, `ember.control` and
+`ember--1.0.sql`. No runtime download is needed on the database host.
+
+## Build and test from source
+
+Use GNU Make, curl, sha256sum, tar and Docker with BuildKit and Linux amd64 support. Run from this repository:
+
+```shell
+make build PG_IMAGE=postgres:17    # installer in data/postgresql/postgres-17/
+make package PG_IMAGE=postgres:17  # archive in data/dist/
+make package-all                   # one archive per supported major
+make lint test                     # default: postgres:18
+make test PG_IMAGE=postgres:15
+make test-all                      # PostgreSQL 15 through 18
+```
+
+`make runtime` runs automatically. It verifies the [Ember runtime](https://github.com/cloudproud/ember.runtime/releases)
+assets pinned by `runtime.version` and `runtime.sha256` and installs them in `data/runtime/`. Use
+`make runtime-update VERSION=vX.Y.Z` to update the pin and commit both lock files. Set `RUNTIME_SOURCE` to the
+absolute path of a local release directory to use its files instead of downloading them.
+
+Without Docker, on a Linux amd64 machine with the server development files (`postgresql-server-dev-17` or
+`postgresql17-devel`), install the files directly and configure `shared_preload_libraries` and sender settings
+manually:
+
+```shell
+make runtime
+make -C ext with_llvm=no && sudo make -C ext with_llvm=no install
+sudo install -m 0755 data/runtime/libember_native-linux-amd64.so "$(pg_config --pkglibdir)/libember_native.so"
+```
+
+`make test` installs the extension in a fresh cluster, checks the runtime's `db-postgresql.json` vectors with
+`ember listen`, exercises configuration restrictions and unavailable or full sockets, then checks signed standalone
+enrollment and sealed captures against a local receiver. Pull requests test the default server. Pushes to `main`
+and adapter tags (`v*`, independent of the runtime version) test every server before a tagged release can publish.
+
+For a live smoke test, use a dedicated test cluster key and check the cluster's activity on the test platform:
+
+```shell
+make smoke EMBER_KEY_FILE=/etc/ember/test.key EMBER_NODE=pg-main
+```
+
+The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESSES` overrides `127.0.0.1:5432`.
+
+## Install
+
+### Standalone
+
+Store the connection key for the `database_cluster` node in a file readable only by `postgres` (mode `0600`).
+Copy the build directory to the host and run as root:
+
+```shell
+./install.sh --config /etc/postgresql/17/main/conf.d/ember.conf \
+  --key-file /etc/ember/cluster.key --node pg-main \
+  --addresses 10.0.0.5:5432,unix:/var/run/postgresql/.s.PGSQL.5432
+```
+
+List the normalized addresses services use so their requests can be joined to statements. The installer places
+`libember_native.so` beside `ember.so`. Restart PostgreSQL. Reserve one `max_worker_processes` slot for the Ember
+background worker. Only that worker loads the sender, reads the key and connects to the edge API over HTTPS; the
+postmaster and client backends never run sender threads. An unavailable sender never switches to the agent.
+Restart after changing the key file. In containers, configure the path at build time and mount the key read-only
+at runtime; never copy it into the image.
+
+### With a host agent
+
+1. Configure the cluster in the agent (`[[cluster]]` with its own `socket_dir`, for example `/run/ember/pg-main`,
+   `uids` the server's user and `addresses` every address services connect to).
+2. Copy the build directory to the database host and run its installer as the user that owns PostgreSQL's
+   directories (root for packages):
+
+   ```shell
+   ./install.sh --config /etc/postgresql/17/main/conf.d/ember.conf --socket /run/ember/pg-main/ember.sock
+   ```
+
+   It checks that `pg_config --version` is the major version the sensor was built for, copies `ember.so` into
+   `pg_config --pkglibdir` (and the optional extension files into its `extension/` directory), and adds to the
+   `--config` file:
+
+   ```ini
+   shared_preload_libraries = 'ember'        # plus the libraries the file already listed
+   ember.socket = '/run/ember/pg-main/ember.sock'
+   ```
+
+   `--config` may be `postgresql.conf` itself, a file in Debian's `conf.d/`, or the `postgresql.conf.sample` that
+   new clusters copy. A rerun replaces what it added. Without `--config` it prints the settings to add. If
+   `ALTER SYSTEM` set `shared_preload_libraries` (`postgresql.auto.conf`), that value wins: add `ember` there.
+   `--pg-config PATH` picks one installation among several.
+3. Restart PostgreSQL: `shared_preload_libraries` is read at server start.
+
+### Docker
+
+Build the sensor for the image, then extend it; the installer configures the sample `initdb` copies, so a new data
+directory starts with the sensor (an existing one needs the two settings in its `postgresql.conf`, or `-c` options):
+
+```dockerfile
+FROM postgres:17
+COPY data/postgresql/postgres-17/ /tmp/ember/
+RUN /tmp/ember/install.sh --config "$(pg_config --sharedir)/postgresql.conf.sample" && rm -rf /tmp/ember
+```
+
+Mount the cluster's socket directory at `/run/ember` (the default `ember.socket` is `/run/ember/ember.sock`):
+
+```shell
+docker run … -v /run/ember/pg-main:/run/ember -v pgdata:/var/lib/postgresql shop-postgres
+# an existing data directory without the settings:
+docker run … shop-postgres postgres -c shared_preload_libraries=ember -c ember.socket=/run/ember/ember.sock
+```
+
+The image's `postgres` user is uid 999: the agent's `uids = [999]`.
+
+### Settings are system settings
+
+| setting | default | |
+|---|---|---|
+| `shared_preload_libraries = 'ember'` | | loads the sensor (loading it any other way does nothing) |
+| `ember.key_file` | empty | standalone: absolute path of the connection key; read at server start |
+| `ember.node` | empty | standalone: database cluster name; read at server start |
+| `ember.addresses` | empty | standalone: comma-separated normalized server addresses; read at server start |
+| `ember.socket` | `/run/ember/ember.sock` | agent socket; used only when all standalone settings are empty |
+| `ember.capture_limit` | `64kB` | statement bytes captured (0 to `128kB`); reloadable |
+| `ember.enabled` | `on` | reloadable |
+
+They come from the server's configuration (`postgresql.conf`, `ALTER SYSTEM` by a superuser); sessions cannot `SET`
+them, so a client cannot switch the sensor off or shrink what it captures.
+
+## Check that it works
+
+- `SHOW shared_preload_libraries;` lists `ember`; `SHOW ember.node;` names the cluster in standalone mode.
+- Check the cluster instance and activity in Ember to confirm delivery. Local counters are not acknowledgments.
+- `CREATE EXTENSION ember;` (optional, in any database) adds `ember_stats()`: `SELECT * FROM ember_stats();` returns
+  the submissions the server sent and dropped since it started.
+- With a host agent, `SHOW ember.socket;` names the socket. The agent's `/metrics` counts the cluster's submissions:
+  `ember_agent_submissions_total{socket="cluster:pg-main",result="accepted"}`.
+- To see the events themselves, stop the agent and run `ember listen /run/ember/pg-main/ember.sock`.
+- Drops are logged to the server log at most once a minute: `ember: dropped N submissions …`. A missing socket
+  means the agent is not running or the directory is not mounted.
+
+## Notes
+
+- A statement's text is the part of the query string that is that statement, without surrounding whitespace and
+  the `;` separating it from the next; a query that does not parse (a syntax error, or an analysis error in a
+  query of several statements) is reported whole. The text is in the database's encoding; names (role, database,
+  `application_name`) are sent as UTF-8, other bytes replaced.
+- A statement completes when its portal closes: with the extended protocol, at the next statement or the end of
+  the transaction; its time is when it started (`Bind` for the extended protocol).
+- The principal is `session_user` as the statement started: a superuser's `SET SESSION AUTHORIZATION` changes it,
+  `SET ROLE` does not.
+- An error at commit (a deferred constraint, a serialization failure) is reported as a further, failed event of the
+  statement that committed (`COMMIT`, or the last statement of an implicit transaction).
+- Failed statements are seen when their error reaches the server log: with `log_min_messages` set above `error`
+  they are not reported.
+- A login that authenticates and then fails (an unknown database, or an unknown role with `trust`) is reported as a
+  successful `db_session`; a client that disconnects while asked for a password (as `psql` does before prompting)
+  made no attempt and is not reported.
+- Parallel workers, autovacuum, replication connections' commands and background workers report nothing. Statements
+  that run at commit outside the client's query (deferred triggers' SQL) are not reported separately.
+- More than 16 open portals at once (cursors of the extended protocol) are not tracked: the further ones are counted
+  as dropped.

@@ -1,0 +1,414 @@
+"""Runs proto/vectors/db-postgresql.json (its `description` states the format) and the failure modes against the
+sensor in a fresh cluster, with `ember listen` on the sensor's socket. Run as root by tests/run.sh."""
+
+import base64
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+from psycopg import pq
+
+from sensor import MARKER, standalone
+
+SOCKET = "/run/ember/ember.sock"
+OUT = "/tmp/ember-listen.jsonl"
+PGDATA = "/tmp/pgdata"
+PGLOG = "/tmp/postgresql.log"
+UNIX_DIR = "/var/run/postgresql"
+UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+failures = 0
+listener = None
+read_at = 0
+# Backend pids whose submissions belong to the runner, not a vector (setup and control connections).
+ignored = set()
+
+
+def fail(name, why):
+    global failures
+    failures += 1
+    print(f"FAIL {name}\n      {why}", flush=True)
+
+
+def ok(name):
+    print(f"ok   {name}", flush=True)
+
+
+def as_postgres(*cmd):
+    subprocess.run(["gosu", "postgres", *cmd], check=True, stdout=subprocess.DEVNULL)
+
+
+# ---- the listener -----------------------------------------------------------------------------------------------
+
+def listen():
+    global listener, read_at
+    stop_listening()
+    open(OUT, "w").close()
+    read_at = 0
+    listener = subprocess.Popen(["ember", "listen", SOCKET], stdout=open(OUT, "w"),
+                                stderr=open("/tmp/ember-listen.err", "w"))
+    for _ in range(100):
+        if os.path.exists(SOCKET):
+            return
+        time.sleep(0.05)
+    raise RuntimeError("ember listen did not bind " + SOCKET + ": " + open("/tmp/ember-listen.err").read())
+
+
+def stop_listening():
+    global listener
+    if listener:
+        listener.kill()
+        listener.wait()
+        listener = None
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+
+
+def submissions():
+    """Submissions received since the last call, without those of ignored pids."""
+    global read_at
+    with open(OUT, "rb") as f:
+        f.seek(read_at)
+        data = f.read()
+    end = data.rfind(b"\n") + 1
+    read_at += end
+    got = [json.loads(line) for line in data[:end].decode().splitlines() if line]
+    return [s for s in got if pid_of(s) not in ignored]
+
+
+def pid_of(submission):
+    return int(submission.get("event", {}).get("connection", {}).get("serverId", "0"))
+
+
+def collect(n, timeout=5.0):
+    """At least n submissions (or what arrived within timeout), then any that follow within a short grace."""
+    got = []
+    deadline = time.time() + timeout
+    while len(got) < n and time.time() < deadline:
+        got += submissions()
+        time.sleep(0.02)
+    time.sleep(0.2)
+    return got + submissions()
+
+
+# ---- the server -------------------------------------------------------------------------------------------------
+
+def conninfo(params):
+    params = dict(params, sslmode="disable", gssencmode="disable")
+    return " ".join(f"{k}='{v}'" for k, v in params.items()).encode()
+
+
+def control(database="postgres", user="postgres"):
+    conn = pq.PGconn.connect(conninfo({"host": UNIX_DIR, "user": user, "dbname": database}))
+    if conn.status != pq.ConnStatus.OK:
+        raise RuntimeError(conn.error_message.decode())
+    ignored.add(conn.backend_pid)
+    return conn
+
+
+def exec_ok(conn, sql):
+    res = conn.exec_(sql.encode())
+    if res.status not in (pq.ExecStatus.COMMAND_OK, pq.ExecStatus.TUPLES_OK):
+        raise RuntimeError(f"{sql}: {conn.error_message.decode()}")
+    return [[None if res.get_value(r, c) is None else res.get_value(r, c).decode() for c in range(res.nfields)]
+            for r in range(res.ntuples)]
+
+
+def initialize():
+    as_postgres("initdb", "-D", PGDATA, "-U", "postgres", "--auth-local=trust", "--auth-host=scram-sha-256")
+    with open(f"{PGDATA}/pg_hba.conf", "w") as f:
+        f.write("local all all trust\n"
+                "host all blocked 127.0.0.1/32 reject\n"
+                "host all all 127.0.0.1/32 scram-sha-256\n")
+    with open(f"{PGDATA}/postgresql.conf", "a") as f:
+        f.write(f"listen_addresses = '127.0.0.1'\nunix_socket_directories = '{UNIX_DIR}'\n")
+    conf = open(f"{PGDATA}/postgresql.conf").read()
+    if "shared_preload_libraries = 'ember'" not in conf or f"ember.socket = '{SOCKET}'" not in conf:
+        raise RuntimeError("initdb did not copy the settings install.sh wrote into postgresql.conf.sample")
+
+def start_server():
+    as_postgres("pg_ctl", "-D", PGDATA, "-l", PGLOG, "-w", "start")
+
+
+def set_settings(conn, settings, reset=False):
+    for name, value in settings.items():
+        exec_ok(conn, f"ALTER SYSTEM RESET {name}" if reset else f"ALTER SYSTEM SET {name} = '{value}'")
+    exec_ok(conn, "SELECT pg_reload_conf()")
+    # The control backend reloads after the postmaster, so a backend forked from now on has the new settings.
+    for _ in range(200):
+        if all(setting == (boot if reset else settings[name]) for name, setting, boot in
+               exec_ok(conn, "SELECT name, setting, boot_val FROM pg_settings WHERE name LIKE 'ember.%'")
+               if name in settings):
+            return
+        time.sleep(0.02)
+    raise RuntimeError(f"settings {settings} not applied")
+
+
+# ---- comparison -------------------------------------------------------------------------------------------------
+
+def camel(k):
+    head, *rest = k.split("_")
+    return head + "".join(p[:1].upper() + p[1:] for p in rest)
+
+
+def canon(v, key=""):
+    """Protojson with camelCase names, defaults dropped and 64-bit integers as strings, so equal messages are equal."""
+    if isinstance(v, list):
+        return [canon(x) for x in v]
+    if not isinstance(v, dict):
+        return v
+    out = {}
+    for k, x in v.items():
+        k = camel(k)
+        if k in ("ts", "size", "serverId") and isinstance(x, int):
+            x = str(x)
+        x = canon(x, k)
+        if x in ("", False, None, [], {}, "ENCODING_UNSPECIFIED", "ORIGIN_CLIENT") or (
+                k in ("ts", "size", "serverId") and x == "0"):
+            continue
+        out[k] = x
+    return dict(sorted(out.items()))
+
+
+def check_event(got, want, pid):
+    """None when got matches want; `pid` is the session's backend pid (None: any non-zero one)."""
+    got = canon(got)
+    want = canon(want)
+    if not got.get("ts"):
+        return "event without ts"
+    if not UUID4.match(got.get("id", "")):
+        return "generated id is not a UUIDv4: " + got.get("id", "")
+    server_id = int(got.get("connection", {}).get("serverId", "0"))
+    if server_id == 0 or (pid is not None and server_id != pid):
+        return f"connection.server_id {server_id}, want the backend pid {pid or '(non-zero)'}"
+    for k in ("ts", "id", "connection"):
+        got.pop(k, None)
+        want.pop(k, None)
+    g = json.dumps(got, ensure_ascii=False, sort_keys=True)
+    w = json.dumps(want, ensure_ascii=False, sort_keys=True)
+    return None if g == w else f"got  {g}\n      want {w}"
+
+
+def describe(submission):
+    """An event for a failure message, with its statement decoded."""
+    ev = submission.get("event", submission)
+    for part in ev.get("parts", []):
+        if part.get("name") == "query":
+            return f"{ev.get('source')} {base64.b64decode(part.get('data', '')).decode(errors='replace')!r}"
+    return json.dumps(ev)
+
+
+# ---- vectors ----------------------------------------------------------------------------------------------------
+
+def run_step(conn, step):
+    """None when the step ended as it must (failed with `error`, or succeeded)."""
+    params = [p.encode() for p in step.get("params", [])]
+    if "prepare" in step:
+        res = conn.prepare(step["prepare"].encode(), step["sql"].encode())
+    elif "execute" in step:
+        res = conn.exec_prepared(step["execute"].encode(), params)
+    elif "params" in step:
+        res = conn.exec_params(step["sql"].encode(), params)
+    else:
+        res = conn.exec_(step["sql"].encode())
+    code = res.error_field(pq.DiagnosticField.SQLSTATE)
+    code = code.decode() if code else None
+    if code != step.get("error"):
+        return f"step {step}: SQLSTATE {code}, want {step.get('error')}: {conn.error_message.decode()}"
+    return None
+
+
+def run_session(name, s):
+    submissions()
+    conn = pq.PGconn.connect(conninfo(s["connect"]))
+    pid = None
+    try:
+        if s.get("fails"):
+            if conn.status == pq.ConnStatus.OK:
+                return fail(name, "connection succeeded, want a failure")
+        elif conn.status != pq.ConnStatus.OK:
+            return fail(name, "connection failed: " + conn.error_message.decode())
+        else:
+            pid = conn.backend_pid
+            for step in s.get("steps", []):
+                why = run_step(conn, step)
+                if why:
+                    return fail(name, why)
+    finally:
+        conn.finish()
+    got = collect(len(s["events"]))
+    for i, want in enumerate(s["events"]):
+        if i >= len(got):
+            return fail(name, f"{len(got)} submissions, want {len(s['events'])}; missing: {describe(want)}")
+        if "event" not in got[i]:
+            return fail(name, f"submission {i} is not an event: {json.dumps(got[i])}")
+        why = check_event(got[i]["event"], want, pid)
+        if why:
+            return fail(name, f"event {i}: {why}")
+    if len(got) > len(s["events"]):
+        return fail(name, "unexpected submissions: " + "; ".join(describe(g) for g in got[len(s["events"]):]))
+    ok(name)
+
+
+def run_vectors(path):
+    doc = json.load(open(path))
+    conns = {}
+    for item in doc.get("setup", []):
+        key = (item["database"], item["user"])
+        if key not in conns:
+            conns[key] = control(item["database"], item["user"])
+        exec_ok(conns[key], item["sql"])
+    for conn in conns.values():
+        conn.finish()
+    ctl = control()
+    for v in doc["vectors"]:
+        settings = v.get("settings", {})
+        if settings:
+            set_settings(ctl, settings)
+        for i, s in enumerate(v["sessions"]):
+            run_session(v["name"] + (f" [session {i + 1}]" if len(v["sessions"]) > 1 else ""), s)
+        if settings:
+            set_settings(ctl, settings, reset=True)
+    ctl.finish()
+
+
+# ---- failure modes ----------------------------------------------------------------------------------------------
+
+def stats(conn):
+    sent, dropped = exec_ok(conn, "SELECT sent, dropped FROM ember_stats()")[0]
+    return int(sent), int(dropped)
+
+
+def statements(n, sql="SELECT 1"):
+    """Runs a session of n statements (and one failing one) over TCP; None when the server served it normally."""
+    conn = pq.PGconn.connect(conninfo({"host": "127.0.0.1", "user": "shop", "password": "shop-secret",
+                                       "dbname": "shop"}))
+    try:
+        if conn.status != pq.ConnStatus.OK:
+            return "connection failed: " + conn.error_message.decode()
+        for _ in range(n):
+            if exec_ok(conn, sql) != [["1"]]:
+                return f"{sql} answered differently"
+        res = conn.exec_(b"SELECT 1 / 0")
+        if res.error_field(pq.DiagnosticField.SQLSTATE) != b"22012":
+            return "SELECT 1 / 0 did not fail with 22012"
+    finally:
+        conn.finish()
+    return None
+
+
+def run_failures():
+    ctl = control("shop")
+    exec_ok(ctl, "CREATE EXTENSION ember")
+
+    name = "sessions cannot change the settings"
+    for setting in ("ember.enabled = off", "ember.capture_limit = 1", "ember.socket = '/tmp/x'",
+                    "ember.node = 'other'", "ember.key_file = '/tmp/key'", "ember.addresses = 'localhost:5432'"):
+        res = ctl.exec_(f"SET {setting}".encode())
+        if res.error_field(pq.DiagnosticField.SQLSTATE) not in (b"55P02", b"42501"):
+            fail(name, f"SET {setting}: {ctl.error_message.decode() or 'accepted'}")
+            break
+    else:
+        ok(name)
+
+    name = "a missing socket: the server serves as before, the submissions are dropped, counted and logged"
+    stop_listening()
+    sent, dropped = stats(ctl)
+    why = statements(5)
+    sent2, dropped2 = stats(ctl)
+    # the session (1), five statements, the failing one, and the ember_stats() call before (counted after it ran)
+    if why:
+        fail(name, why)
+    elif dropped2 - dropped != 8 or sent2 != sent:
+        fail(name, f"sent {sent}->{sent2}, dropped {dropped}->{dropped2}, want 8 more dropped and none sent")
+    elif "ember: dropped" not in open(PGLOG).read():
+        fail(name, "no drop logged in the server log")
+    else:
+        ok(name)
+
+    name = "a full socket never blocks the server: the submissions are dropped"
+    listen()
+    os.kill(listener.pid, signal.SIGSTOP)
+    _, dropped = stats(ctl)
+    began = time.time()
+    why = statements(3000)
+    took = time.time() - began
+    _, dropped2 = stats(ctl)
+    os.kill(listener.pid, signal.SIGCONT)
+    if why:
+        fail(name, why)
+    elif took > 30:
+        fail(name, f"3000 statements took {took:.1f}s")
+    elif dropped2 == dropped:
+        fail(name, "nothing dropped")
+    else:
+        ok(name)
+
+    name = "ember.enabled = off: nothing is submitted"
+    listen()
+    set_settings(ctl, {"ember.enabled": "off"})
+    why = statements(3)
+    got = collect(0)
+    set_settings(ctl, {"ember.enabled": "off"}, reset=True)
+    if why:
+        fail(name, why)
+    elif got:
+        fail(name, "submitted: " + "; ".join(describe(g) for g in got))
+    else:
+        ok(name)
+
+    name = "ember.enabled back on: submitting again"
+    why = statements(1)
+    got = collect(3)
+    if why or len(got) != 3:
+        fail(name, why or f"{len(got)} submissions, want 3")
+    else:
+        ok(name)
+    ctl.finish()
+
+
+def run_standalone(smoke):
+    with standalone("postgres", "127.0.0.1:5432", smoke) as (key, node, addresses):
+        config = f"{PGDATA}/postgresql.conf"
+        subprocess.run(["/tmp/ember/install.sh", "--config", config, "--key-file", key, "--node", node,
+                        "--addresses", addresses], check=True)
+        with open(config, "a") as f:
+            f.write("listen_addresses = ''\n")
+        start_server()
+        try:
+            ctl = control()
+            if exec_ok(ctl, "SHOW ember.node") != [[node]]:
+                raise RuntimeError("standalone sensor settings not applied")
+            if exec_ok(ctl, f"SELECT '{MARKER}'") != [[MARKER]]:
+                raise RuntimeError("standalone statement failed")
+            exec_ok(ctl, "CREATE EXTENSION ember")
+            if stats(ctl)[0] < 2:
+                raise RuntimeError("standalone sender did not accept the submissions")
+            ctl.finish()
+        finally:
+            as_postgres("pg_ctl", "-D", PGDATA, "-m", "fast", "-t", "20", "stop")
+
+
+def main():
+    initialize()
+    if sys.argv[1] == "--smoke":
+        return run_standalone(True)
+    listen()
+    start_server()
+    try:
+        run_vectors(sys.argv[1])
+        run_failures()
+    finally:
+        stop_listening()
+        subprocess.run(["gosu", "postgres", "pg_ctl", "-D", PGDATA, "-m", "fast", "stop"], stdout=subprocess.DEVNULL)
+    if failures:
+        print(f"{failures} failed; server log:\n" + open(PGLOG).read()[-4000:])
+        sys.exit(1)
+    run_standalone(False)
+
+
+main()

@@ -1,0 +1,5 @@
+/data/
+/ext/*.o
+/ext/*.so
+/ext/*.bc
+__pycache__/

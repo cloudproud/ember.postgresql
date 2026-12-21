@@ -1,0 +1,5 @@
+# ember: the Ember PostgreSQL sensor's counters (ember_stats()); the sensor itself runs from shared_preload_libraries.
+comment = 'Ember sensor counters'
+default_version = '1.0'
+module_pathname = '$libdir/ember'
+relocatable = true

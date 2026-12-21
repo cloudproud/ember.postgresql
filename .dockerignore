@@ -1,0 +1,6 @@
+*
+!install.sh
+!ext/Makefile
+!ext/ember.c
+!ext/ember.control
+!ext/ember--1.0.sql
