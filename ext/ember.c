@@ -71,6 +71,7 @@ static char *socket_path;
 static char *key_file;
 static char *cluster_node;
 static char *addresses;
+static char *api_url;
 static bool standalone;
 /* An unnamed socketpair inherited across fork: no filesystem permissions, pathname, key or thread in a backend. */
 static int queue[2] = {-1, -1};
@@ -1057,7 +1058,7 @@ ember_worker_main(Datum arg)
 		ereport(LOG_SERVER_ONLY, (errmsg("ember: standalone sender library unavailable")));
 		proc_exit(1);
 	}
-	sender = api.postgres(key_file, cluster_node, addresses, queue[1]);
+	sender = api.postgres(key_file, cluster_node, addresses, api_url, queue[1]);
 	if (!sender)
 	{
 		dlclose(api.lib);
@@ -1117,6 +1118,9 @@ _PG_init(void)
 	DefineCustomStringVariable("ember.addresses",
 							   "Comma-separated server addresses for standalone enrollment.",
 							   NULL, &addresses, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
+	DefineCustomStringVariable("ember.api_url",
+							   "Standalone sender's edge API URL, replacing the connection key's.",
+							   NULL, &api_url, "", PGC_POSTMASTER, GUC_SUPERUSER_ONLY, NULL, NULL, NULL);
 	DefineCustomIntVariable("ember.capture_limit",
 							"Bytes of each statement's text captured.",
 							NULL, &capture_limit, 65536, 0, CAPTURE_MAX, PGC_SIGHUP, GUC_UNIT_BYTE, NULL, NULL, NULL);
@@ -1124,7 +1128,7 @@ _PG_init(void)
 							 "Submits statements and sessions.",
 							 NULL, &enabled, true, PGC_SIGHUP, 0, NULL, NULL, NULL);
 	MarkGUCPrefixReserved("ember");
-	standalone = *key_file || *cluster_node || *addresses;
+	standalone = *key_file || *cluster_node || *addresses || *api_url;
 	if (standalone)
 		register_sender();
 

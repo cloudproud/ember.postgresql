@@ -75,13 +75,15 @@ For a live smoke test, use a dedicated test cluster key and check the cluster's 
 make smoke EMBER_KEY_FILE=/etc/ember/test.key EMBER_NODE=pg-main
 ```
 
-The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESSES` overrides `127.0.0.1:5432`.
+The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESSES` overrides `127.0.0.1:5432`;
+`EMBER_API_URL` sets `ember.api_url`.
 
 ## Install
 
 ### Standalone
 
-Allow outbound HTTPS to the edge API in the connection key. New keys default to `https://edge.lab.ember.cloudproud.io`.
+Allow outbound HTTPS to the edge API in the connection key (or `--api-url`). New keys default to
+`https://edge.lab.ember.cloudproud.io`.
 
 Store the connection key for the `database_cluster` node in a file readable only by `postgres` (mode `0600`).
 Copy the build directory to the host and run as root:
@@ -92,7 +94,8 @@ Copy the build directory to the host and run as root:
   --addresses 10.0.0.5:5432,unix:/var/run/postgresql/.s.PGSQL.5432
 ```
 
-List the normalized addresses services use so their requests can be joined to statements. The installer places
+List the normalized addresses services use so their requests can be joined to statements. To reach another edge
+API than the key names, add `--api-url https://edge.example.com`: it becomes `ember.api_url`. The installer places
 `libember_native.so` beside `ember.so`. Restart PostgreSQL. Reserve one `max_worker_processes` slot for the Ember
 background worker. Only that worker loads the sender, reads the key and connects to the edge API over HTTPS; the
 postmaster and client backends never run sender threads. An unavailable sender never switches to the agent.
@@ -154,6 +157,7 @@ The image's `postgres` user is uid 999: the agent's `uids = [999]`.
 | `ember.key_file` | empty | standalone: absolute path of the connection key; read at server start |
 | `ember.node` | empty | standalone: database cluster name; read at server start |
 | `ember.addresses` | empty | standalone: comma-separated normalized server addresses; read at server start |
+| `ember.api_url` | empty | standalone: edge API URL replacing the key's (empty: the key's); read at server start |
 | `ember.socket` | `/run/ember/ember.sock` | agent socket; used only when all standalone settings are empty |
 | `ember.capture_limit` | `64kB` | statement bytes captured (0 to `128kB`); reloadable |
 | `ember.enabled` | `on` | reloadable |

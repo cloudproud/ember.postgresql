@@ -45,5 +45,5 @@ test-all:
 smoke: test-image
 	test -f "$(EMBER_KEY_FILE)" && test -n "$(EMBER_NODE)" || { echo "set EMBER_KEY_FILE and EMBER_NODE"; exit 1; }
 	$(SENSOR_RUN) --network "$(SMOKE_NETWORK)" -v "$(abspath $(EMBER_KEY_FILE))":/connection.key:ro \
-	  -e EMBER_NODE -e EMBER_ADDRESSES -e EMBER_ALLOW_INSECURE_HTTP "$(TEST_TAG)" \
+	  -e EMBER_NODE -e EMBER_ADDRESSES -e EMBER_API_URL -e EMBER_ALLOW_INSECURE_HTTP "$(TEST_TAG)" \
 	  python3 /usr/src/ember/tests/runner.py --smoke

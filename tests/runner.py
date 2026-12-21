@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 
 from psycopg import pq
 
@@ -307,7 +308,8 @@ def run_failures():
 
     name = "sessions cannot change the settings"
     for setting in ("ember.enabled = off", "ember.capture_limit = 1", "ember.socket = '/tmp/x'",
-                    "ember.node = 'other'", "ember.key_file = '/tmp/key'", "ember.addresses = 'localhost:5432'"):
+                    "ember.node = 'other'", "ember.key_file = '/tmp/key'", "ember.addresses = 'localhost:5432'",
+                    "ember.api_url = 'http://127.0.0.1:9'"):
         res = ctl.exec_(f"SET {setting}".encode())
         if res.error_field(pq.DiagnosticField.SQLSTATE) not in (b"55P02", b"42501"):
             fail(name, f"SET {setting}: {ctl.error_message.decode() or 'accepted'}")
@@ -371,13 +373,56 @@ def run_failures():
     ctl.finish()
 
 
+def platform_url(path, replace):
+    """Rewrites the connection key file to name `replace` as its platform_url and returns the URL it named."""
+    with open(path) as f:
+        prefix, body = f.read().strip().split("_", 1)
+    msg = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))[:-4]
+    # platform_url is field 1, written first; ember-receiver's URL fits a one-byte length.
+    if msg[0] != 0x0a or msg[1] >= 0x80:
+        raise RuntimeError("unexpected connection key layout")
+    old = msg[2:2 + msg[1]].decode()
+    msg = bytes([0x0a, len(replace)]) + replace.encode() + msg[2 + msg[1]:]
+    # Without O_CREAT, which protected_regular refuses even root on another user's file in /tmp.
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), "w") as f:
+        f.write(prefix + "_" + base64.urlsafe_b64encode(msg + zlib.crc32(msg).to_bytes(4, "big")).decode().rstrip("="))
+    return old
+
+
 def run_standalone(smoke):
     with standalone("postgres", "127.0.0.1:5432", smoke) as (key, node, addresses):
         config = f"{PGDATA}/postgresql.conf"
-        subprocess.run(["/tmp/ember/install.sh", "--config", config, "--key-file", key, "--node", node,
-                        "--addresses", addresses], check=True)
         with open(config, "a") as f:
             f.write("listen_addresses = ''\n")
+
+        def install(api_url):
+            subprocess.run(["/tmp/ember/install.sh", "--config", config, "--key-file", key, "--node", node,
+                            "--addresses", addresses, *(["--api-url", api_url] if api_url else [])], check=True)
+
+        if smoke:
+            install(os.environ.get("EMBER_API_URL"))
+        else:
+            install("ftp://127.0.0.1")
+            logged = os.path.getsize(PGLOG)
+            start_server()
+            try:
+                for _ in range(200):
+                    with open(PGLOG) as f:
+                        f.seek(logged)
+                        if "ember: cannot start standalone sender" in f.read():
+                            break
+                    time.sleep(0.05)
+                else:
+                    raise RuntimeError("an invalid ember.api_url did not keep the standalone sender from starting")
+                ctl = control()
+                if exec_ok(ctl, "SELECT 1") != [["1"]]:
+                    raise RuntimeError("the server did not serve with an invalid ember.api_url")
+                ctl.finish()
+            finally:
+                as_postgres("pg_ctl", "-D", PGDATA, "-m", "fast", "-t", "20", "stop")
+            print("ok: an invalid ember.api_url keeps the sender from starting", flush=True)
+            # Only ember.api_url reaches the receiver: the key now names a closed port.
+            install(platform_url(key, "http://127.0.0.1:9"))
         start_server()
         try:
             ctl = control()
