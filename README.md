@@ -81,6 +81,8 @@ The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESS
 
 ### Standalone
 
+Allow outbound HTTPS to the edge API in the connection key. New keys default to `https://edge.lab.ember.cloudproud.io`.
+
 Store the connection key for the `database_cluster` node in a file readable only by `postgres` (mode `0600`).
 Copy the build directory to the host and run as root:
 
