@@ -35,8 +35,9 @@ lint: runtime
 test-image: runtime
 	$(DOCKER_BUILD) --target test -t "$(TEST_TAG)" . >/dev/null
 
+# The kernel's default queue of 10 datagrams drops submissions when a vector outruns `ember listen` on a busy machine.
 test: test-image
-	$(SENSOR_RUN) "$(TEST_TAG)" sh /usr/src/ember/tests/run.sh
+	$(SENSOR_RUN) --sysctl net.unix.max_dgram_qlen=512 "$(TEST_TAG)" sh /usr/src/ember/tests/run.sh
 
 test-all:
 	for image in $(PG_IMAGES); do $(MAKE) test PG_IMAGE="$$image" || exit 1; done
