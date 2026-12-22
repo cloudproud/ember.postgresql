@@ -184,7 +184,8 @@ them, so a client cannot switch the sensor off or shrink what it captures.
   query of several statements) is reported whole. The text is in the database's encoding; names (role, database,
   `application_name`) are sent as UTF-8, other bytes replaced.
 - A statement completes when its portal closes: with the extended protocol, at the next statement or the end of
-  the transaction; its time is when it started (`Bind` for the extended protocol).
+  the transaction or savepoint, rolled back or not; its time is when it started (`Bind` for the extended protocol)
+  and its rows are those of all its fetches.
 - The principal is `session_user` as the statement started: a superuser's `SET SESSION AUTHORIZATION` changes it,
   `SET ROLE` does not.
 - An error at commit (a deferred constraint, a serialization failure) is reported as a further, failed event of the

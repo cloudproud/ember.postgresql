@@ -6,6 +6,8 @@ import json
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -277,6 +279,112 @@ def run_vectors(path):
     ctl.finish()
 
 
+# ---- portals ------------------------------------------------------------------------------------------------------
+
+class Wire:
+    """A raw protocol session (trust, unix socket): libpq cannot leave a portal suspended (Execute's row limit)."""
+
+    def __init__(self, user):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(10)
+        self.sock.connect(f"{UNIX_DIR}/.s.PGSQL.5432")
+        body = struct.pack("!i", 196608) + f"user\0{user}\0database\0shop\0\0".encode()
+        self.sock.sendall(struct.pack("!i", len(body) + 4) + body)
+        self.file = self.sock.makefile("rb")
+        self.ready()
+
+    def send(self, kind, body=b""):
+        self.sock.sendall(kind + struct.pack("!i", len(body) + 4) + body)
+
+    def ready(self):
+        """Reads up to ReadyForQuery; the SQLSTATE of an error among the answers, or None."""
+        error = None
+        while True:
+            kind = self.file.read(1)
+            body = self.file.read(struct.unpack("!i", self.file.read(4))[0] - 4)
+            if kind == b"E":
+                error = next(f[1:].decode() for f in body.split(b"\0") if f[:1] == b"C")
+            elif kind == b"Z":
+                return error
+
+    def query(self, sql):
+        self.send(b"Q", sql.encode() + b"\0")
+        return self.ready()
+
+    def fetch(self, sql, *limits):
+        """Binds sql to the portal `p` and executes it once per row limit, leaving it open."""
+        self.send(b"P", b"\0" + sql.encode() + b"\0\0\0")
+        self.send(b"B", b"p\0\0" + struct.pack("!hhh", 0, 0, 0))
+        for limit in limits:
+            self.send(b"E", b"p\0" + struct.pack("!i", limit))
+        self.send(b"S")
+        return self.ready()
+
+    def close(self):
+        self.send(b"X")
+        self.file.close()
+        self.sock.close()
+
+
+def outcomes(got):
+    """(statement, error, rows) per `db` submission."""
+    out = []
+    for s in got:
+        if s["event"]["source"] == "db":
+            parts = {p["name"]: p for p in s["event"]["parts"]}
+            result = {p["key"]: p["value"] for p in parts["result"]["pairs"]}
+            out.append((base64.b64decode(parts["query"]["data"]).decode(), result["error"], result.get("rows")))
+    return out
+
+
+def run_portals():
+    series = "SELECT * FROM generate_series(1, {})"
+
+    def check(name, steps, want, user="shop"):
+        submissions()
+        session = Wire(user)
+        try:
+            errors = [e for e in (step(session) for step in steps) if e]
+        finally:
+            session.close()
+        got = outcomes(collect(len(want) + 1))
+        if got != want:
+            fail(name, f"got  {got}\n      want {want} (errors {errors})")
+        else:
+            ok(name)
+
+    begin, rollback = (lambda s: s.query("BEGIN")), (lambda s: s.query("ROLLBACK"))
+    done = [("BEGIN", "0", None)]
+    check("a portal fetched in batches is one event with all of its rows",
+          [begin, lambda s: s.fetch(series.format(5), 2, 2, 2), lambda s: s.query("COMMIT")],
+          done + [("COMMIT", "0", None), (series.format(5), "0", "5")])
+    check("a portal still open when a later statement aborts the transaction is reported",
+          [begin, lambda s: s.fetch(series.format(3), 0), lambda s: s.query("SELEC 1"), rollback],
+          done + [("SELEC 1", "42601", None), (series.format(3), "0", "3"), ("ROLLBACK", "0", None)])
+    # more savepoints than portals the sensor tracks at once, then a portal that ends normally
+    check("a portal still open when its savepoint is rolled back is reported, and no longer tracked",
+          [begin, *[step for i in range(1, 21) for step in (
+              lambda s: s.query("SAVEPOINT a"), lambda s, i=i: s.fetch(series.format(i), 0),
+              lambda s: s.query("ROLLBACK TO a"))],
+           lambda s: s.fetch(series.format(30), 0), lambda s: s.query("COMMIT")],
+          done + [event for i in range(1, 21) for event in (
+              ("SAVEPOINT a", "0", None), ("ROLLBACK TO a", "0", None), (series.format(i), "0", str(i)))]
+          + [("COMMIT", "0", None), (series.format(30), "0", "30")])
+    check("a portal of a released savepoint belongs to the one around it",
+          [begin, lambda s: s.query("SAVEPOINT a"), lambda s: s.query("SAVEPOINT b"),
+           lambda s: s.fetch(series.format(3), 1), lambda s: s.query("RELEASE b"), lambda s: s.query("ROLLBACK TO a"),
+           lambda s: s.query("COMMIT")],
+          done + [("SAVEPOINT a", "0", None), ("SAVEPOINT b", "0", None), ("RELEASE b", "0", None),
+                  ("ROLLBACK TO a", "0", None), (series.format(3), "0", "1"), ("COMMIT", "0", None)])
+    check("a failing portal is reported once, as failed",
+          [begin, lambda s: s.fetch("SELECT 1 / (3 - i) FROM generate_series(1, 5) i", 1, 0), rollback],
+          done + [("SELECT 1 / (3 - i) FROM generate_series(1, 5) i", "22012", None), ("ROLLBACK", "0", None)])
+    check("a failing portal whose error is not logged is not reported as successful",
+          [lambda s: s.query("SET log_min_messages = fatal"), begin,
+           lambda s: s.fetch("SELECT 1 / (3 - i) FROM generate_series(1, 5) i", 1, 0), rollback],
+          [("SET log_min_messages = fatal", "0", None), *done, ("ROLLBACK", "0", None)], user="postgres")
+
+
 # ---- failure modes ----------------------------------------------------------------------------------------------
 
 def stats(conn):
@@ -446,6 +554,7 @@ def main():
     start_server()
     try:
         run_vectors(sys.argv[1])
+        run_portals()
         run_failures()
     finally:
         stop_listening()

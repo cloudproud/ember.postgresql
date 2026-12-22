@@ -96,7 +96,7 @@ static int sock = -1;
 static unsigned char buf[MAX_SUBMISSION];
 /* Executor and utility nesting: statements run at depth 0 are the client's own (functions run theirs deeper). */
 static int nesting;
-/* Inside emit_log_hook: nothing may log. */
+/* Inside emit_log_hook or a transaction's abort: nothing may log. */
 static bool in_emit;
 /* This connection attempt's db_session event was handled (sent, or not reported). */
 static bool session_done;
@@ -118,6 +118,8 @@ typedef struct
 {
 	QueryDesc *qd;				/* NULL: free */
 	Statement st;
+	uint64 rows;				/* of every ExecutorRun so far: es_processed is the last one's only */
+	SubTransactionId subid;		/* the subtransaction whose abort ends the portal */
 } Slot;
 
 static Slot slots[SLOTS];
@@ -509,7 +511,7 @@ w_connection(ew *w)
 
 /*
  * Counts a dropped submission; logs to the server log only, at most once a minute for the whole server, with the
- * drops since the last log. Inside emit_log_hook it only counts.
+ * drops since the last log. Inside emit_log_hook and a transaction's abort it only counts.
  */
 static void
 drop(const char *why)
@@ -780,6 +782,8 @@ ember_ExecutorStart(QueryDesc *qd, int eflags)
 	}
 	slot->qd = qd;
 	slot->st = st;
+	slot->rows = 0;
+	slot->subid = GetCurrentSubTransactionId();
 }
 
 #if PG_VERSION_NUM >= 180000
@@ -815,7 +819,10 @@ ember_ExecutorRun(QueryDesc *qd, ScanDirection direction, uint64 count, bool exe
 	}
 	PG_END_TRY();
 	if (slot)
+	{
+		slot->rows += qd->estate->es_processed;
 		cur.active = false;
+	}
 }
 
 static void
@@ -853,7 +860,7 @@ ember_ExecutorEnd(QueryDesc *qd)
 	if (slot)
 	{
 		st = slot->st;
-		rows = qd->estate ? qd->estate->es_processed : 0;
+		rows = slot->rows;
 		run(&st, slot);
 	}
 	if (prev_ExecutorEnd)
@@ -946,11 +953,41 @@ ember_emit_log(ErrorData *edata)
 		prev_emit_log(edata);
 }
 
+/*
+ * An abort ends the portals of the (sub)transaction (InvalidSubTransactionId: all) without ExecutorEnd: reports what
+ * they ran before it. The callbacks come before the portals' memory, which holds the statement texts, is freed.
+ */
+static void
+abort_slots(SubTransactionId subid)
+{
+	int i;
+
+	/* the statement that failed is not one of them, even when its error never reached emit_log_hook */
+	if (nesting == 0)
+	{
+		if (cur.active && cur.slot)
+			cur.slot->qd = NULL;
+		cur.active = false;
+	}
+	in_emit = true;
+	for (i = 0; i < SLOTS; i++)
+	{
+		if (!slots[i].qd || (subid != InvalidSubTransactionId && slots[i].subid != subid))
+			continue;
+		slots[i].qd = NULL;
+		if (enabled)
+			submit_statement(&slots[i].st, "0", true, slots[i].rows);
+	}
+	in_emit = false;
+}
+
 /* The end of a top-level transaction (not one a procedure or utility ends inside a statement) ends every portal. */
 static void
 ember_xact(XactEvent event, void *arg)
 {
-	if (nesting == 0 && (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE))
+	if (event == XACT_EVENT_ABORT)
+		abort_slots(InvalidSubTransactionId);
+	else if (nesting == 0 && (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PREPARE))
 	{
 		memset(slots, 0, sizeof slots);
 		cur.active = false;
@@ -960,8 +997,18 @@ ember_xact(XactEvent event, void *arg)
 static void
 ember_subxact(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
 {
-	if (nesting == 0 && event == SUBXACT_EVENT_ABORT_SUB)
-		cur.active = false;
+	int i;
+
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		abort_slots(mySubid);
+	else if (event == SUBXACT_EVENT_COMMIT_SUB)
+	{
+		for (i = 0; i < SLOTS; i++)
+		{
+			if (slots[i].subid == mySubid)
+				slots[i].subid = parentSubid;
+		}
+	}
 }
 
 /* ---- sessions ------------------------------------------------------------------------------------------------- */
