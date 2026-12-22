@@ -1,10 +1,13 @@
-# Builds ember.so against the PostgreSQL of PG_IMAGE (an official Debian-based postgres image, or one based on it).
+# Builds ember.so against the PostgreSQL of BUILD_IMAGE, an official postgres image on the oldest supported Debian: a
+# library built on a newer glibc can need symbols an older one lacks, and then the server does not start. PG_IMAGE (an
+# official Debian-based postgres image of the same major version, or one based on it) is the server it is tested in.
 # `--target so --output DIR` writes the install directory (ember.so, the extension files, PG_MAJOR, install.sh); the
 # `test` stage, which `make test` tests, is that PostgreSQL with the sensor installed by install.sh into the
 # postgresql.conf.sample new clusters copy, and Python with psycopg for tests/runner.py.
 ARG PG_IMAGE=postgres:18
+ARG BUILD_IMAGE=postgres:18-bookworm
 
-FROM ${PG_IMAGE} AS build
+FROM ${BUILD_IMAGE} AS build
 RUN set -eux; \
     major="$(pg_config --version | sed -n 's/^PostgreSQL \([0-9]*\).*/\1/p')"; \
     apt-get update; apt-get install -y --no-install-recommends gcc make libc6-dev libkrb5-dev libssl-dev \

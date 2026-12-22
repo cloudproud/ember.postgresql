@@ -21,8 +21,8 @@ submissions. The sender extracts observations and seals raw events before signin
 
 ## Get the installer
 
-Supported: PostgreSQL 15, 16, 17 and 18 on Linux amd64 with glibc (the official Debian-based `postgres` images,
-PGDG and distribution packages). Alpine images (musl) are not supported.
+Supported: PostgreSQL 15, 16, 17 and 18 on Linux amd64 with glibc 2.34 or later (the official Debian-based `postgres`
+images, PGDG and distribution packages). Alpine images (musl) are not supported.
 
 Download the archive for your server's **major version** and `SHA256SUMS` from the same
 [release](https://github.com/cloudproud/ember.postgresql/releases). For example, for PostgreSQL 17, in an empty
@@ -46,8 +46,11 @@ make package PG_IMAGE=postgres:17  # archive in data/dist/
 make package-all                   # one archive per supported major
 make lint test                     # default: postgres:18
 make test PG_IMAGE=postgres:15
-make test-all                      # PostgreSQL 15 through 18
+make test-all                      # PostgreSQL 15 through 18, on Debian 12 and 13
 ```
+
+The extension is compiled in `BUILD_IMAGE`, by default PG_IMAGE's Debian 12 (bookworm) variant, so it also loads on
+systems older than the server image. Set it when `PG_IMAGE` is not an official tag.
 
 `make runtime` runs automatically. It verifies the [Ember runtime](https://github.com/cloudproud/ember.runtime/releases)
 assets pinned by `runtime.version` and `runtime.sha256` and installs them in `data/runtime/`. Use

@@ -5,11 +5,14 @@ include runtime.mk
 
 PG_IMAGE ?= postgres:18
 PG_IMAGES ?= postgres:15 postgres:16 postgres:17 postgres:18
+TEST_IMAGES ?= $(PG_IMAGES) $(PG_IMAGES:%=%-bookworm)
+# Built on the oldest supported Debian, whatever PG_IMAGE runs on (Dockerfile).
+BUILD_IMAGE ?= $(PG_IMAGE:%-bookworm=%)-bookworm
 IMAGE_TAG := $(subst :,-,$(subst /,-,$(PG_IMAGE)))
 OUT ?= $(CURDIR)/data/postgresql/$(IMAGE_TAG)
 TEST_TAG := ember-postgresql-test:$(IMAGE_TAG)
 DOCKER_BUILD := docker build --platform linux/amd64 --build-context runtime="$(RUNTIME_DIR)" -q \
-	--build-arg PG_IMAGE="$(PG_IMAGE)" --build-arg EXTRA_CFLAGS="-Wall -Wextra -Wno-unused-parameter -Werror"
+	--build-arg PG_IMAGE="$(PG_IMAGE)" --build-arg BUILD_IMAGE="$(BUILD_IMAGE)" --build-arg EXTRA_CFLAGS="-Wall -Wextra -Wno-unused-parameter -Werror"
 SENSOR_RUN := docker run --rm --platform linux/amd64 -v "$(CURDIR)/tests":/usr/src/ember/tests:ro \
 	-v "$(RUNTIME_DIR)":/runtime:ro -e PYTHONPATH=/runtime/tests
 SMOKE_NETWORK ?= host
@@ -40,7 +43,7 @@ test: test-image
 	$(SENSOR_RUN) --sysctl net.unix.max_dgram_qlen=512 "$(TEST_TAG)" sh /usr/src/ember/tests/run.sh
 
 test-all:
-	for image in $(PG_IMAGES); do $(MAKE) test PG_IMAGE="$$image" || exit 1; done
+	for image in $(TEST_IMAGES); do $(MAKE) test PG_IMAGE="$$image" || exit 1; done
 
 # Only the standalone sender contacts the platform; the transient server uses a Unix socket.
 smoke: test-image
