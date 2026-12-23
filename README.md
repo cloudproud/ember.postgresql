@@ -13,6 +13,9 @@ optional host agent:
   program, the `pg_hba.conf` method and the SQLSTATE of a failure (a wrong password, a `reject` rule, any other
   refusal while it connects).
 
+Literals of secret-named columns (`user_pass = '…'`) and passwords a statement sets (`ALTER USER app PASSWORD '…'`) are
+replaced with `[redacted]` before the statement is sealed. Other literals stay in the sealed evidence.
+
 The platform joins a statement to the service request that ran it through the backend pid, which the service's
 sensor reports when it connects (`pg_connect`), and keeps it in the stream of that service against this database.
 
