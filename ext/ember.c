@@ -345,18 +345,22 @@ w_zstr(ew *w, uint32 field, const char *s)
 		w_str(w, field, s, strlen(s));
 }
 
+static void
+w_keyvalue(ew *w, uint32 field, const char *key, const char *value)
+{
+	size_t at = w_open(w, field);
+
+	w_zstr(w, 1, key);
+	w_zstr(w, 2, value);
+	w_close(w, at);
+}
+
 /* A KeyValue of a Part's pairs; an empty or NULL value writes no pair. */
 static void
 w_pair(ew *w, const char *key, const char *value)
 {
-	size_t at;
-
-	if (!value || !*value)
-		return;
-	at = w_open(w, 4);
-	w_zstr(w, 1, key);
-	w_zstr(w, 2, value);
-	w_close(w, at);
+	if (value && *value)
+		w_keyvalue(w, 4, key, value);
 }
 
 /* Starts a Part: name, encoding and origin. */
@@ -671,7 +675,7 @@ submit_session(const Port *port, const char *error, bool authenticated)
 	size_t part;
 
 	ev = w_event(&w, now_ms(), "db_session");
-	w_zstr(&w, 7, "connect");
+	w_keyvalue(&w, 19, "event", "connect");
 	part = w_part(&w, "session", ENCODING_PAIRS, ORIGIN_CLIENT);
 	w_pair(&w, "user", port->user_name);
 	w_pair(&w, "database", port->database_name);

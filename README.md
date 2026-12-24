@@ -114,6 +114,9 @@ To remove more than secret values, add `--redact 'query.email, query.$*'` and
 
 ### With a host agent
 
+Update the agent first: this version needs an agent built with Ember runtime 0.7.0 or later. An older one drops the
+sensor's session events.
+
 1. Configure the cluster in the agent (`[[cluster]]` with its own `socket_dir`, for example `/run/ember/pg-main`,
    `uids` the server's user and `addresses` every address services connect to).
 2. Copy the build directory to the database host and run its installer as the user that owns PostgreSQL's
