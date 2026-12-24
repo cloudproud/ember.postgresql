@@ -2,6 +2,9 @@
 sensor in a fresh cluster, with `ember listen` on the sensor's socket. Run as root by tests/run.sh."""
 
 import base64
+import contextlib
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -15,6 +18,7 @@ import zlib
 
 from psycopg import pq
 
+from sealed import Receiver, write_secret
 from sensor import MARKER, standalone
 
 SOCKET = "/run/ember/ember.sock"
@@ -417,7 +421,8 @@ def run_failures():
     name = "sessions cannot change the settings"
     for setting in ("ember.enabled = off", "ember.capture_limit = 1", "ember.socket = '/tmp/x'",
                     "ember.node = 'other'", "ember.key_file = '/tmp/key'", "ember.addresses = 'localhost:5432'",
-                    "ember.api_url = 'http://127.0.0.1:9'"):
+                    "ember.api_url = 'http://127.0.0.1:9'", "ember.redact = '!query.*'",
+                    "ember.identity_key_file = '/tmp/key'"):
         res = ctl.exec_(f"SET {setting}".encode())
         if res.error_field(pq.DiagnosticField.SQLSTATE) not in (b"55P02", b"42501"):
             fail(name, f"SET {setting}: {ctl.error_message.decode() or 'accepted'}")
@@ -497,42 +502,234 @@ def platform_url(path, replace):
     return old
 
 
+def install(key, node, addresses, **options):
+    """Configures the standalone sender with install.sh; `api_url`, `redact` and `identity_key_file` are optional."""
+    args = [arg for name, value in options.items() if value for arg in ("--" + name.replace("_", "-"), value)]
+    subprocess.run(["/tmp/ember/install.sh", "--config", f"{PGDATA}/postgresql.conf", "--key-file", key,
+                    "--node", node, "--addresses", addresses, *args], check=True, stdout=subprocess.DEVNULL)
+
+
+@contextlib.contextmanager
+def server():
+    """The server running with its current configuration; yields a function that waits for a line in its log."""
+    logged = os.path.getsize(PGLOG) if os.path.exists(PGLOG) else 0
+
+    def wait_log(text):
+        for _ in range(200):
+            with open(PGLOG) as f:
+                f.seek(logged)
+                if text in f.read():
+                    return
+            time.sleep(0.05)
+        raise RuntimeError(f"not in the server log: {text}")
+
+    start_server()
+    try:
+        yield wait_log
+    finally:
+        as_postgres("pg_ctl", "-D", PGDATA, "-m", "fast", "-t", "20", "stop")
+
+
+# ---- redaction ----------------------------------------------------------------------------------------------------
+
+# Synthetic. No sealed item, request body or log line may hold any of them.
+SECRET = "synthetic-hunter2"
+EMAIL = "ann@example.test"
+IDENTITY = "synthetic-identity-key-0123456789abcdef"
+NESTED = {"db": {"password": SECRET, "port": 5432}, "on": [{"token": SECRET, "value": "blue"}]}
+# Without rules: a statement and what is sealed of it (None: the same).
+DEFAULTS = [
+    (f"INSERT INTO accounts (name, user_pass) VALUES ('ann', '{SECRET}'), ('bob', E'{SECRET}\\'x')",
+     "INSERT INTO accounts (name, user_pass) VALUES ('ann', '[redacted]'), ('bob', '[redacted]')"),
+    (f"UPDATE accounts SET \"API_Key\" = $${SECRET}$$, color = 'blue' WHERE id = 7",
+     "UPDATE accounts SET \"API_Key\" = '[redacted]', color = 'blue' WHERE id = 7"),
+    (f"SELECT * FROM (SELECT * FROM accounts WHERE a.session_id IN ('{SECRET}', '{SECRET}')) a WHERE a.color = 'red'",
+     "SELECT * FROM (SELECT * FROM accounts WHERE a.session_id IN ('[redacted]', '[redacted]')) a WHERE a.color = 'red'"),
+    (f"ALTER ROLE nobody_here PASSWORD '{SECRET}' VALID UNTIL '2030-01-01'",
+     "ALTER ROLE nobody_here PASSWORD '[redacted]' VALID UNTIL '2030-01-01'"),
+    (f"CREATE USER MAPPING FOR shop SERVER nowhere OPTIONS (user 'app', password '{SECRET}')",
+     "CREATE USER MAPPING FOR shop SERVER nowhere OPTIONS (user 'app', password '[redacted]')"),
+    (f"SELEC 1 WHERE token = '{SECRET}'", "SELEC 1 WHERE token = '[redacted]'"),
+    (f"SELECT 1 WHERE 'a' = 'b' AND password = '{SECRET}", "SELECT 1 WHERE 'a' = 'b' AND password = '[redacted]'"),
+    (f"UPDATE accounts SET password = crypt('{SECRET}', gen_salt('bf')), color = upper('blue') WHERE id = 7",
+     "UPDATE accounts SET password = crypt('[redacted]', gen_salt('[redacted]')), color = upper('blue') WHERE id = 7"),
+    (f"SET app.jwt_token TO '{SECRET}'", "SET app.jwt_token TO '[redacted]'"),
+    (f"SELECT set_config('app.token', '{SECRET}', false)", "SELECT set_config('app.token', '[redacted]', false)"),
+    (f"SELECT * FROM settings WHERE config->>'password' = '{SECRET}' AND config->>'color' = 'blue'",
+     "SELECT * FROM settings WHERE config->>'password' = '[redacted]' AND config->>'color' = 'blue'"),
+    ("INSERT INTO settings (config) VALUES ('" + json.dumps(NESTED) + "')",
+     "INSERT INTO settings (config) VALUES ('" + json.dumps(NESTED).replace(SECRET, "[redacted]") + "')"),
+    (f"CREATE SUBSCRIPTION s CONNECTION 'host=db.test user=app password={SECRET}' PUBLICATION p",
+     "CREATE SUBSCRIPTION s CONNECTION 'host=db.test user=app password=[redacted]' PUBLICATION p"),
+    (f"SELECT * FROM links WHERE url = 'https://app:{SECRET}@api.test/a?token={SECRET}&page=2'",
+     "SELECT * FROM links WHERE url = 'https://app:[redacted]@api.test/a?token=[redacted]&page=2'"),
+    (f"DO $$ BEGIN EXECUTE 'ALTER ROLE nobody_here PASSWORD ''{SECRET}'''; END $$",
+     "DO ' BEGIN EXECUTE ''ALTER ROLE nobody_here PASSWORD ''''[redacted]''''''; END '"),
+    (f"SELECT 1 /* page=2 password={SECRET} */", "SELECT 1 /* page=2 password=[redacted] */"),
+    ("SELECT * FROM settings WHERE value = 'blue' AND key = 'theme' AND author = 'ann'", None),
+]
+# The example of README.md, a pattern with an exception, and the program.
+RULES = "query.email, query.value, query.$*, query.size_*, !query.size_label, session.program"
+RULED = [
+    (f"UPDATE accounts SET email = '{EMAIL}', color = 'blue' WHERE id = 7",
+     "UPDATE accounts SET email = '[redacted]', color = 'blue' WHERE id = 7"),
+    (f"SELECT * FROM settings WHERE value = '{SECRET}' AND size_cm = 7 AND size_label = 'L' AND color = 'red'",
+     "SELECT * FROM settings WHERE value = '[redacted]' AND size_cm = '[redacted]' AND size_label = 'L' AND color = 'red'"),
+    (f"INSERT INTO accounts VALUES (7, '{SECRET}')", "INSERT INTO accounts VALUES ('[redacted]', '[redacted]')"),
+    (f"INSERT INTO accounts (name, password) SELECT 'ann', '{SECRET}'",
+     "INSERT INTO accounts (name, password) SELECT '[redacted]', '[redacted]'"),
+    (f"SELECT login(password => '{SECRET}')", "SELECT login(password => '[redacted]')"),
+    (f"SELECT * FROM accounts WHERE password = ANY(ARRAY['{SECRET}']) AND color = 'red'",
+     "SELECT * FROM accounts WHERE password = ANY(ARRAY['[redacted]']) AND color = 'red'"),
+    (f"SELECT set_config('app.x', '{SECRET}', false)", "SELECT set_config('[redacted]', '[redacted]', false)"),
+]
+
+
+def vectors(path):
+    """The runtime's redaction vectors of PostgreSQL statements: rules -> [(statement, sealed)]."""
+    out = {}
+    with open(path) as f:
+        cases = json.load(f)
+    for case in cases:
+        part, sealed = ({p["name"]: p for p in ev.get("parts", [])}.get("query", {}) for ev in (case["event"], case["sealed"]))
+        if part.get("encoding") == "ENCODING_POSTGRESQL" and not part.get("truncated") and not case.get("identity_key"):
+            text = [base64.b64decode(p["data"]).decode() for p in (part, sealed)]
+            out.setdefault(case.get("rules", ""), []).append(tuple(text))
+    return out
+
+
+def run_redaction():
+    """What the standalone sender seals, opened with the receiver's key."""
+    key, identity, node = "/tmp/redaction.key", "/tmp/identity.key", ("shop-db", "127.0.0.1:5432")
+    pseudonym = lambda domain, value: hmac.new(IDENTITY.encode(), f"{domain}:{value}".encode(), hashlib.sha256).hexdigest()
+    receiver = Receiver()
+
+    def check(name, cases, prepare=None, **options):
+        """Runs the statements as `shop` over TCP and compares the sealed ones; returns the sealed events."""
+        install(key, *node, **options)
+        first = len(receiver.events)
+        with server():
+            if prepare:
+                ctl = control()
+                set_settings(ctl, prepare)
+            conn = pq.PGconn.connect(conninfo({"host": "127.0.0.1", "user": "shop", "password": "shop-secret",
+                                               "dbname": "shop", "application_name": "checkout"}))
+            for sql, _ in cases:
+                # Bound parameters are never captured; the statement's own error does not matter.
+                if "$1" in sql:
+                    conn.exec_params(sql.encode(), [SECRET.encode()])
+                else:
+                    conn.exec_(sql.encode())
+            conn.finish()
+            if prepare:
+                set_settings(ctl, prepare, reset=True)
+                ctl.finish()
+        # Stopping the server flushed the sender.
+        got = [ev for _, ev in receiver.events[first:]]
+        statements = [ev["query"] for ev in got if ev["source"] == "db" and ev["principal"] != "postgres"
+                      and ev["principal"] != pseudonym("user", "postgres")]
+        want = [sql if sealed is None else sealed for sql, sealed in cases]
+        everything = b"".join([*receiver.wire, *(raw for raw, _ in receiver.events)])
+        with open(PGLOG) as f:
+            log = f.read()
+        if receiver.errors:
+            fail(name, f"the receiver refused a request: {receiver.errors}")
+        elif statements != want:
+            fail(name, f"got  {statements}\n      want {want}")
+        elif any(value.encode() in everything for value in (SECRET, IDENTITY)):
+            fail(name, "a secret in what the sender sent")
+        elif IDENTITY in log:
+            fail(name, "the identity key in the server log")
+        else:
+            ok(name)
+        return got
+
+    def refused(name, line, **options):
+        """The sender must not enroll, and the server must serve."""
+        registered = receiver.registered
+        install(key, *node, **options)
+        with server() as wait_log:
+            wait_log(line)
+            why = statements(1)
+        if why or receiver.registered != registered:
+            fail(name, why or "the sender enrolled")
+        else:
+            ok(name)
+
+    try:
+        receiver.write_key(key, "postgres")
+        write_secret(identity, IDENTITY + "\n", "postgres")
+        got = check("secret values are redacted from sealed statements without any rule", DEFAULTS
+                       + [("SELECT 1 WHERE 'x' = $1", None)])
+        session = {"user": "shop", "database": "shop", "program": "checkout"}
+        if not any(ev["source"] == "db_session" and ev["session"] == session for ev in got):
+            fail("a session without secrets is sealed as it is", got)
+        else:
+            ok("a session without secrets is sealed as it is")
+        cut = f"ALTER ROLE nobody_here PASSWORD '{SECRET}'"
+        check("a statement cut inside a password keeps no part of it",
+              [(cut, "ALTER ROLE nobody_here PASSWORD '[redacted]'")],
+              prepare={"ember.capture_limit": str(cut.index(SECRET) + 5)})
+
+        got = check("ember.redact: rules remove more, exceptions keep", RULED, redact=RULES, identity_key_file=identity)
+        want = (pseudonym("user", "shop"), pseudonym("address", "127.0.0.1"), "[redacted]", "0")
+        name = "ember.identity_key_file: users and addresses are pseudonyms, results stay"
+        seen = {(ev["principal"], ev["client_address"], ev["session"]["program"], ev["result"]["error"])
+                for ev in got if ev["source"] == "db" and "set_config" in ev["query"]}
+        if seen != {want} or EMAIL.encode() in b"".join(raw for raw, _ in receiver.events):
+            fail(name, f"got {seen}, want {want}")
+        else:
+            ok(name)
+        for i, (rules, cases) in enumerate(vectors("/runtime/proto/vectors/redact.json").items()):
+            check(f"the runtime's redaction vectors [{i + 1}]", cases, redact=rules)
+
+        refused("an invalid rule keeps the sender from starting", "ember: cannot start standalone sender", redact="!")
+        refused("a missing identity key keeps the sender from starting", "ember: cannot start the sender",
+                identity_key_file="/tmp/missing.key")
+        name = "rules without a connection key send nothing, also not to an agent"
+        with open(f"{PGDATA}/postgresql.conf") as f:
+            conf = f.read()
+        listen()
+        with open(f"{PGDATA}/postgresql.conf", "w") as f:
+            f.write(re.sub(r"(?m)^ember\..*\n", "", conf) + "ember.redact = 'query.*'\n")
+        with server() as wait_log:
+            wait_log("ember: cannot start standalone sender")
+            why = statements(1)
+            got = collect(0)
+        with open(f"{PGDATA}/postgresql.conf", "w") as f:
+            f.write(conf)
+        stop_listening()
+        if why or got:
+            fail(name, why or f"the agent's socket got {len(got)} submissions")
+        else:
+            ok(name)
+    finally:
+        receiver.close()
+        for path in (key, identity):
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+# ---- standalone enrollment ------------------------------------------------------------------------------------------
+
 def run_standalone(smoke):
     with standalone("postgres", "127.0.0.1:5432", smoke) as (key, node, addresses):
-        config = f"{PGDATA}/postgresql.conf"
-        with open(config, "a") as f:
+        with open(f"{PGDATA}/postgresql.conf", "a") as f:
             f.write("listen_addresses = ''\n")
-
-        def install(api_url):
-            subprocess.run(["/tmp/ember/install.sh", "--config", config, "--key-file", key, "--node", node,
-                            "--addresses", addresses, *(["--api-url", api_url] if api_url else [])], check=True)
-
         if smoke:
-            install(os.environ.get("EMBER_API_URL"))
+            install(key, node, addresses, api_url=os.environ.get("EMBER_API_URL"))
         else:
-            install("ftp://127.0.0.1")
-            logged = os.path.getsize(PGLOG)
-            start_server()
-            try:
-                for _ in range(200):
-                    with open(PGLOG) as f:
-                        f.seek(logged)
-                        if "ember: cannot start standalone sender" in f.read():
-                            break
-                    time.sleep(0.05)
-                else:
-                    raise RuntimeError("an invalid ember.api_url did not keep the standalone sender from starting")
+            install(key, node, addresses, api_url="ftp://127.0.0.1")
+            with server() as wait_log:
+                wait_log("ember: cannot start standalone sender")
                 ctl = control()
                 if exec_ok(ctl, "SELECT 1") != [["1"]]:
                     raise RuntimeError("the server did not serve with an invalid ember.api_url")
                 ctl.finish()
-            finally:
-                as_postgres("pg_ctl", "-D", PGDATA, "-m", "fast", "-t", "20", "stop")
             print("ok: an invalid ember.api_url keeps the sender from starting", flush=True)
             # Only ember.api_url reaches the receiver: the key now names a closed port.
-            install(platform_url(key, "http://127.0.0.1:9"))
-        start_server()
-        try:
+            install(key, node, addresses, api_url=platform_url(key, "http://127.0.0.1:9"))
+        with server():
             ctl = control()
             if exec_ok(ctl, "SHOW ember.node") != [[node]]:
                 raise RuntimeError("standalone sensor settings not applied")
@@ -542,8 +739,6 @@ def run_standalone(smoke):
             if stats(ctl)[0] < 2:
                 raise RuntimeError("standalone sender did not accept the submissions")
             ctl.finish()
-        finally:
-            as_postgres("pg_ctl", "-D", PGDATA, "-m", "fast", "-t", "20", "stop")
 
 
 def main():
@@ -559,6 +754,7 @@ def main():
     finally:
         stop_listening()
         subprocess.run(["gosu", "postgres", "pg_ctl", "-D", PGDATA, "-m", "fast", "stop"], stdout=subprocess.DEVNULL)
+    run_redaction()
     if failures:
         print(f"{failures} failed; server log:\n" + open(PGLOG).read()[-4000:])
         sys.exit(1)

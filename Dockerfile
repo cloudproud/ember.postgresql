@@ -3,7 +3,7 @@
 # official Debian-based postgres image of the same major version, or one based on it) is the server it is tested in.
 # `--target so --output DIR` writes the install directory (ember.so, the extension files, PG_MAJOR, install.sh); the
 # `test` stage, which `make test` tests, is that PostgreSQL with the sensor installed by install.sh into the
-# postgresql.conf.sample new clusters copy, and Python with psycopg for tests/runner.py.
+# postgresql.conf.sample new clusters copy, and Python with psycopg and cryptography for tests/runner.py.
 ARG PG_IMAGE=postgres:18
 ARG BUILD_IMAGE=postgres:18-bookworm
 
@@ -26,7 +26,7 @@ FROM build AS bundle
 COPY --from=runtime libember_native-linux-amd64.so /out/libember_native.so
 
 FROM ${PG_IMAGE} AS test
-RUN set -eux; apt-get update; apt-get install -y --no-install-recommends python3 python3-psycopg; \
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends python3 python3-psycopg python3-cryptography; \
     rm -rf /var/lib/apt/lists/*
 COPY --from=bundle /out/ /tmp/ember/
 RUN /tmp/ember/install.sh --config "$(pg_config --sharedir)/postgresql.conf.sample" --socket /run/ember/ember.sock

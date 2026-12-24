@@ -13,8 +13,8 @@ optional host agent:
   program, the `pg_hba.conf` method and the SQLSTATE of a failure (a wrong password, a `reject` rule, any other
   refusal while it connects).
 
-Literals of secret-named columns (`user_pass = '…'`) and passwords a statement sets (`ALTER USER app PASSWORD '…'`) are
-replaced with `[redacted]` before the statement is sealed. Other literals stay in the sealed evidence.
+Secret values are replaced with `[redacted]` before a statement is sealed; you choose what else is
+("[Redaction](#redaction)").
 
 The platform joins a statement to the service request that ran it through the backend pid, which the service's
 sensor reports when it connects (`pg_connect`), and keeps it in the stream of that service against this database.
@@ -72,8 +72,9 @@ sudo install -m 0755 data/runtime/libember_native-linux-amd64.so "$(pg_config --
 
 `make test` installs the extension in a fresh cluster, checks the runtime's `db-postgresql.json` vectors with
 `ember listen`, exercises configuration restrictions and unavailable or full sockets, then checks signed standalone
-enrollment and sealed captures against a local receiver. Pull requests test the default server. Pushes to `main`
-and adapter tags (`v*`, independent of the runtime version) test every server before a tagged release can publish.
+enrollment and sealed captures against a local receiver, and opens sealed statements to check their redaction. Pull
+requests test the default server. Pushes to `main` and adapter tags (`v*`, independent of the runtime version) test
+every server before a tagged release can publish.
 
 For a live smoke test, use a dedicated test cluster key and check the cluster's activity on the test platform:
 
@@ -107,6 +108,9 @@ background worker. Only that worker loads the sender, reads the key and connects
 postmaster and client backends never run sender threads. An unavailable sender never switches to the agent.
 Restart after changing the key file. In containers, configure the path at build time and mount the key read-only
 at runtime; never copy it into the image.
+
+To remove more than secret values, add `--redact 'query.email, query.$*'` and
+`--identity-key-file /etc/ember/identity.key` ("[Redaction](#redaction)").
 
 ### With a host agent
 
@@ -164,12 +168,67 @@ The image's `postgres` user is uid 999: the agent's `uids = [999]`.
 | `ember.node` | empty | standalone: database cluster name; read at server start |
 | `ember.addresses` | empty | standalone: comma-separated normalized server addresses; read at server start |
 | `ember.api_url` | empty | standalone: edge API URL replacing the key's (empty: the key's); read at server start |
+| `ember.redact` | empty | standalone: redaction rules ("[Redaction](#redaction)"); read at server start |
+| `ember.identity_key_file` | empty | standalone: absolute path of the identity key; read at server start |
 | `ember.socket` | `/run/ember/ember.sock` | agent socket; used only when all standalone settings are empty |
 | `ember.capture_limit` | `64kB` | statement bytes captured (0 to `128kB`); reloadable |
 | `ember.enabled` | `on` | reloadable |
 
 They come from the server's configuration (`postgresql.conf`, `ALTER SYSTEM` by a superuser); sessions cannot `SET`
 them, so a client cannot switch the sensor off or shrink what it captures.
+
+## Redaction
+
+Redaction runs on the database host, before anything is hashed, sealed or sent. A redacted value is the string
+`[redacted]`; the statement around it, its result and its row count stay.
+
+Without any setting, secrets that a name points to go: literals of columns and settings whose name says so (`password`,
+`token`, `api_key`, `private_key`, `session` and the like), passwords a statement sets, and `name=value` pairs, JSON
+fields and URL passwords inside other literals and comments. Everything else stays in the sealed evidence, also under a
+generic name such as `value`.
+
+| statement | sealed |
+|---|---|
+| `INSERT INTO users (name, user_pass) VALUES ('ann', 'x')` | `INSERT INTO users (name, user_pass) VALUES ('ann', '[redacted]')` |
+| `ALTER ROLE app PASSWORD 'x'` | `ALTER ROLE app PASSWORD '[redacted]'` |
+| `UPDATE users SET password = crypt('x', gen_salt('bf'))` | `UPDATE users SET password = crypt('[redacted]', gen_salt('[redacted]'))` |
+| `… CONNECTION 'host=db user=app password=x'` | `… CONNECTION 'host=db user=app password=[redacted]'` |
+| `… VALUES ('{"password":"x","color":"blue"}')` | `… VALUES ('{"password":"[redacted]","color":"blue"}')` |
+| `SELECT * FROM settings WHERE value = 'blue'` | unchanged |
+| `SELECT * FROM users WHERE token = $1` | unchanged: parameter values are never captured |
+
+`ember.redact` holds rules for everything else, separated by commas or whitespace:
+
+```ini
+ember.redact = 'query.email, query.value, query.$*'
+ember.identity_key_file = '/etc/ember/identity.key'
+```
+
+- `query.COLUMN` names the literals compared with, assigned to or inserted into a column. A literal without a column is
+  `query.$1`, `query.$2`, … in the order of the statement: function arguments, and `INSERT` without a column list.
+  `query.$*` is all of those.
+- `session.program` is the client's `application_name`; `session.user` and `session.database` are what a login asked for.
+- `*` matches any characters, and `!` keeps what it matches. The last matching rule wins: `query.*, !query.color, !query.id`
+  removes every literal except those of two columns.
+- A value a rule removes is also gone from the learned profile, so detection no longer sees changes in it. Name the
+  columns that need it rather than `query.*`.
+- `ember.identity_key_file` names a file with 32 to 1024 bytes, readable only by `postgres`. The session role and the
+  client address become keyed hashes; Ember never receives the key.
+- With an invalid rule or an unreadable key the sender does not start: the server log says so, PostgreSQL serves as
+  before, and nothing is reported.
+
+These settings belong to the standalone sender. With a host agent the statement crosses the host's Unix socket as it
+is, and the agent redacts it before sealing: set `redact` and `identity_key_file` in the agent's configuration.
+`ember.redact` without a connection key sends nothing, rather than sending to an agent that does not know the rules.
+
+Names of tables, columns and databases are never redacted. Some secrets need a rule:
+
+- `query.$*` for literals the sender cannot tie to a column: positional values (`INSERT INTO users VALUES ('ann', 'x')`),
+  function arguments, also named ones (`pgp_sym_encrypt(card, 'x')`, `login(password => 'x')`), `INSERT … SELECT`,
+  `MERGE`, `SET (name, password) = (…)`, `password = ANY(ARRAY['x'])`, `'x'::text = password`, a column's `DEFAULT` and
+  `SELECT 'x' AS password`.
+- The rule of its column for a secret in free text (`Bearer x`).
+- `query` to remove every literal and comment.
 
 ## Check that it works
 

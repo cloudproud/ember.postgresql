@@ -2,8 +2,8 @@
 # Installs the Ember PostgreSQL sensor from this directory (`make build` or an unpacked release) into the
 # PostgreSQL that `pg_config` names, and optionally configures it (README.md, "Install").
 #
-#   install.sh [--config FILE] [--socket PATH | --key-file PATH --node NAME --addresses LIST [--api-url URL]]
-#              [--pg-config PATH]
+#   install.sh [--config FILE] [--socket PATH | --key-file PATH --node NAME --addresses LIST [--api-url URL]
+#              [--redact RULES] [--identity-key-file PATH]] [--pg-config PATH]
 #
 # --config FILE   adds `shared_preload_libraries` (its existing list plus ember) and sender settings to FILE
 #                 (postgresql.conf, a file in Debian's conf.d/, or the postgresql.conf.sample new clusters copy),
@@ -13,6 +13,8 @@
 # --node NAME     standalone: name of the database cluster.
 # --addresses LIST standalone: comma-separated normalized addresses clients use.
 # --api-url URL   standalone: the edge API URL, replacing the connection key's (default: the key's).
+# --redact RULES  standalone: redaction rules, separated by commas or spaces (README.md, "Redaction").
+# --identity-key-file PATH standalone: absolute path to the key that pseudonymizes users and addresses.
 # --pg-config     the pg_config of the PostgreSQL to install into (default: pg_config on PATH).
 set -eu
 
@@ -23,6 +25,8 @@ key_file=
 node=
 addresses=
 api_url=
+redact=
+identity_key_file=
 pg_config=pg_config
 
 while [ $# -gt 0 ]; do
@@ -33,6 +37,8 @@ while [ $# -gt 0 ]; do
 	--node) node=$2; shift 2 ;;
 	--addresses) addresses=$2; shift 2 ;;
 	--api-url) api_url=$2; shift 2 ;;
+	--redact) redact=$2; shift 2 ;;
+	--identity-key-file) identity_key_file=$2; shift 2 ;;
 	--pg-config) pg_config=$2; shift 2 ;;
 	-h | --help) sed -n '2,/^set -eu/{ /^#/s/^# \{0,1\}//p; }' "$0"; exit 0 ;;
 	*) echo "install.sh: unknown argument $1 (see --help)" >&2; exit 2 ;;
@@ -50,11 +56,11 @@ major=$(echo "$version" | sed -n 's/^PostgreSQL \([0-9][0-9]*\).*/\1/p')
 built=$(cat "$dir/PG_MAJOR")
 [ -n "$major" ] || die "cannot read the major version of: $version"
 [ "$major" = "$built" ] || die "this ember.so is for PostgreSQL $built, $pg_config is $version: build it for $major"
-case "$key_file$node$addresses$api_url$socket" in
+case "$key_file$node$addresses$api_url$redact$identity_key_file$socket" in
 *\"* | *\'* | *\\* | *[[:cntrl:]]*) die "settings must not contain quotes, backslashes or control characters" ;;
 esac
-if [ -n "$key_file$node$addresses$api_url" ]; then
-	[ -z "$socket" ] || die "use either standalone settings or --socket"
+if [ -n "$key_file$node$addresses$api_url$redact$identity_key_file" ]; then
+	[ -z "$socket" ] || die "use either standalone settings or --socket (the agent's configuration has its own redact)"
 	case $key_file in
 	/*) ;;
 	*) die "standalone requires an absolute --key-file" ;;
@@ -64,11 +70,19 @@ if [ -n "$key_file$node$addresses$api_url" ]; then
 	esac
 	[ "${#node}" -le 64 ] || die "--node too long"
 	[ -n "$addresses" ] || die "standalone requires --addresses"
+	case $identity_key_file in
+	'' | /*) ;;
+	*) die "--identity-key-file must be an absolute path" ;;
+	esac
 	settings="ember.key_file = '$key_file'
 ember.node = '$node'
 ember.addresses = '$addresses'"
 	[ -z "$api_url" ] || settings="$settings
 ember.api_url = '$api_url'"
+	[ -z "$redact" ] || settings="$settings
+ember.redact = '$redact'"
+	[ -z "$identity_key_file" ] || settings="$settings
+ember.identity_key_file = '$identity_key_file'"
 else
 	socket=${socket:-/run/ember/ember.sock}
 	case $socket in
