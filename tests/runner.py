@@ -18,6 +18,7 @@ import zlib
 
 from psycopg import pq
 
+from conformance.operations import check_event as check_standard
 from sealed import Receiver, write_secret
 from sensor import MARKER, standalone
 
@@ -253,6 +254,10 @@ def run_session(name, s):
             return fail(name, f"{len(got)} submissions, want {len(s['events'])}; missing: {describe(want)}")
         if "event" not in got[i]:
             return fail(name, f"submission {i} is not an event: {json.dumps(got[i])}")
+        # As sent: the comparison removes what differs per run. A statement sends no operation, its SQL names it.
+        broken = check_standard(got[i]["event"])
+        if broken or got[i]["event"].get("source") == "db" and got[i]["event"].get("operation"):
+            return fail(name, f"event {i} breaks the operation standard: {broken or 'a statement with an operation'}")
         why = check_event(got[i]["event"], want, pid)
         if why:
             return fail(name, f"event {i}: {why}")
@@ -585,6 +590,18 @@ RULED = [
 ]
 
 
+# A runtime that ships the operation standard names a statement's `command`; older ones, up to v0.7.0, its `verb`.
+COMMAND = "command" if os.path.exists("/runtime/proto/vectors/operations.json") else "verb"
+# A statement and the operation the platform receives for it.
+OPERATIONS = [
+    ("SELECT * FROM accounts WHERE id = 7", {COMMAND: "SELECT", "table": "accounts"}),
+    ("insert into public.accounts (name) values ('ann')", {COMMAND: "INSERT", "table": "accounts"}),
+    ("UPDATE ONLY accounts SET color = 'blue' WHERE id = 7", {COMMAND: "UPDATE", "table": "accounts"}),
+    ("SELECT 1", {COMMAND: "SELECT"}),
+    ("BEGIN", {COMMAND: "BEGIN"}),
+]
+
+
 def vectors(path):
     """The runtime's redaction vectors of PostgreSQL statements: rules -> [(statement, sealed)]."""
     out = {}
@@ -666,6 +683,15 @@ def run_redaction():
             fail("a session without secrets is sealed as it is", got)
         else:
             ok("a session without secrets is sealed as it is")
+        first = len(receiver.operations)
+        check("statements for the operation standard", [(sql, None) for sql, _ in OPERATIONS])
+        name = f"the platform receives a statement's {COMMAND} and table, and a login's event"
+        got = [op for op, (_, ev) in zip(receiver.operations[first:], receiver.events[first:]) if ev["principal"] == "shop"]
+        want = [{"event": "connect"}] + [operation for _, operation in OPERATIONS]
+        if got != want:
+            fail(name, f"got  {got}\n      want {want}")
+        else:
+            ok(name)
         cut = f"ALTER ROLE nobody_here PASSWORD '{SECRET}'"
         check("a statement cut inside a password keeps no part of it",
               [(cut, "ALTER ROLE nobody_here PASSWORD '[redacted]'")],
