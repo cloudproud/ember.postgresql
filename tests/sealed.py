@@ -69,6 +69,11 @@ def event(data):
     return out
 
 
+def operation(observation):
+    """The operation the runtime read from an event, as the platform receives it: `Observation.operation`."""
+    return {p[1][0].decode(): p[2][0].decode() for p in map(fields, fields(observation).get(20, []))}
+
+
 class Receiver:
     def __init__(self):
         self.key = rsa.generate_private_key(65537, 3072)
@@ -76,6 +81,7 @@ class Receiver:
         self.registered = 0
         self.wire = []
         self.events = []
+        self.operations = []
         self.errors = []
         receiver = self
 
@@ -134,6 +140,7 @@ class Receiver:
                 key = HKDF(sha, 32, None, b"ember/v1/seal/item" + ordinal).derive(data_key)
                 sealed = AESGCM(key).decrypt(bytes(12), item[4][0], batch[3][0] + batch[8][0] + ordinal)
                 self.events.append((sealed, event(sealed)))
+                self.operations.append(operation(item[2][0]))
         return 204, b""
 
 
