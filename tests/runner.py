@@ -590,15 +590,13 @@ RULED = [
 ]
 
 
-# A runtime that ships the operation standard names a statement's `command`; older ones, up to v0.7.0, its `verb`.
-COMMAND = "command" if os.path.exists("/runtime/proto/vectors/operations.json") else "verb"
 # A statement and the operation the platform receives for it.
 OPERATIONS = [
-    ("SELECT * FROM accounts WHERE id = 7", {COMMAND: "SELECT", "table": "accounts"}),
-    ("insert into public.accounts (name) values ('ann')", {COMMAND: "INSERT", "table": "accounts"}),
-    ("UPDATE ONLY accounts SET color = 'blue' WHERE id = 7", {COMMAND: "UPDATE", "table": "accounts"}),
-    ("SELECT 1", {COMMAND: "SELECT"}),
-    ("BEGIN", {COMMAND: "BEGIN"}),
+    ("SELECT * FROM accounts WHERE id = 7", {"command": "SELECT", "table": "accounts"}),
+    ("insert into public.accounts (name) values ('ann')", {"command": "INSERT", "table": "accounts"}),
+    ("UPDATE ONLY accounts SET color = 'blue' WHERE id = 7", {"command": "UPDATE", "table": "accounts"}),
+    ("SELECT 1", {"command": "SELECT"}),
+    ("BEGIN", {"command": "BEGIN"}),
 ]
 
 
@@ -685,7 +683,7 @@ def run_redaction():
             ok("a session without secrets is sealed as it is")
         first = len(receiver.operations)
         check("statements for the operation standard", [(sql, None) for sql, _ in OPERATIONS])
-        name = f"the platform receives a statement's {COMMAND} and table, and a login's event"
+        name = "the platform receives a statement's command and table, and a login's event"
         got = [op for op, (_, ev) in zip(receiver.operations[first:], receiver.events[first:]) if ev["principal"] == "shop"]
         want = [{"event": "connect"}] + [operation for _, operation in OPERATIONS]
         if got != want:
