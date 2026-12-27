@@ -14,7 +14,7 @@ TEST_TAG := ember-postgresql-test:$(IMAGE_TAG)
 DOCKER_BUILD := docker build --platform linux/amd64 --build-context runtime="$(RUNTIME_DIR)" -q \
 	--build-arg PG_IMAGE="$(PG_IMAGE)" --build-arg BUILD_IMAGE="$(BUILD_IMAGE)" --build-arg EXTRA_CFLAGS="-Wall -Wextra -Wno-unused-parameter -Werror"
 SENSOR_RUN := docker run --rm --platform linux/amd64 -v "$(CURDIR)/tests":/usr/src/ember/tests:ro \
-	-v "$(RUNTIME_DIR)":/runtime:ro -e PYTHONPATH=/runtime/tests
+	-v "$(RUNTIME_DIR)":/runtime:ro -e PYTHONPATH=/runtime/tests:/runtime/proto
 SMOKE_NETWORK ?= host
 
 .PHONY: build package package-all lint test-image test test-all smoke
